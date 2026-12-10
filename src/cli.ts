@@ -6,6 +6,7 @@ import { encodeArchive } from "./intake/archive.js";
 import { counterView } from "./reports/inventory.js";
 import { readSurvey, reconcileSurvey } from "./reports/survey.js";
 import { difference } from "./reports/compare.js";
+import { focusLane, traceBox } from "./reports/relay.js";
 import { hashReport, issue, original, readReport, verify, writeNew, type Source } from "./reports/snapshot.js";
 
 const contract = {
@@ -18,8 +19,17 @@ const contract = {
   counter: ["policy", "archive", "width", "wave", "at"],
   diff: ["policy", "archive", "revised", "width"],
   survey: ["policy", "archive", "width", "counts"],
+  relay: ["policy", "archive", "width", "at", "box", "lane", "out"],
+  transfer: ["policy", "archive", "width", "at", "box", "lane", "out"],
+  transfers: ["policy", "archive", "width", "at", "box", "lane", "out"],
+  handoff: ["policy", "archive", "width", "at", "box", "lane", "out"],
+  board: ["policy", "archive", "width", "at", "box", "lane", "out"],
+  desk: ["policy", "archive", "width", "at", "box", "lane", "out"],
+  trace: ["policy", "archive", "width", "box"],
+  track: ["policy", "archive", "width", "box"],
 } as const;
 type Command = keyof typeof contract;
+const relayCommands = new Set<Command>(["relay", "transfer", "transfers", "handoff", "board", "desk"]);
 
 class Flags {
   private readonly rows = new Map<string, string[]>();
@@ -104,8 +114,23 @@ export async function run(args: string[]): Promise<{ data: unknown; code: number
   const width = widthNumber(flags.optional("width") ?? "65536");
   const survey = command === "survey"
     ? readSurvey(await userJson(flags.required("counts")), parsePolicy(raw)) : undefined;
-  const at = command === "counter" ? decimal(flags.required("at"), "time", 0, END_OF_DAY - 1) : survey?.at;
+  let at: number | undefined = survey?.at;
+  if (command === "counter") {
+    at = decimal(flags.required("at"), "time", 0, END_OF_DAY - 1);
+  } else if (relayCommands.has(command as Command)) {
+    const atText = flags.optional("at");
+    if (atText !== undefined) at = decimal(atText, "time", 0, END_OF_DAY - 1);
+  }
   const reviewed = await readReport(raw, inputs, width, at);
+  const evidenceFor = async (box: string) => {
+    const events = reviewed.result.decisions.filter(row => row.box === box);
+    if (!events.length) throw new Error("no recorded activity for box");
+    const entries = [];
+    for (const event of events) {
+      entries.push({ event, raw: (await original(event.evidence, inputs)).toString("hex") });
+    }
+    return { box, entries };
+  };
   switch (command) {
     case "replay": {
       const out = flags.optional("out");
@@ -122,24 +147,31 @@ export async function run(args: string[]): Promise<{ data: unknown; code: number
       const check = verify(reviewed, await userJson(flags.required("signed")));
       return result(check, check.valid ? 0 : 3);
     }
-    case "evidence": {
-      const box = key(flags.required("box"), "box");
-      const events = reviewed.result.decisions.filter(row => row.box === box);
-      if (!events.length) throw new Error("no recorded activity for box");
-      const entries = [];
-      for (const event of events) {
-        entries.push({ event, raw: (await original(event.evidence, inputs)).toString("hex") });
-      }
-      return result({ box, entries });
-    }
+    case "evidence":
+    case "trace":
+    case "track":
+      return result(await evidenceFor(key(flags.required("box"), "box")));
     case "counter":
       return result(counterView(reviewed.policy, reviewed.result, flags.required("wave"), at!));
     case "survey":
       return result(reconcileSurvey(reviewed.policy, reviewed.result, survey!));
     case "diff":
       return result(difference(reviewed, await readReport(raw, flags.sources("revised"), width)));
-    default:
+    default: {
+      if (relayCommands.has(command as Command)) {
+        let board = reviewed.board;
+        const lane = flags.optional("lane");
+        if (lane !== undefined) board = focusLane(board, key(lane, "lane"));
+        const box = flags.optional("box");
+        const payload = box === undefined ? board : { board, trace: traceBox(reviewed.result, key(box, "box")) };
+        const out = flags.optional("out");
+        if (!out) return result(payload);
+        await writeNew(out, outputText(payload));
+        return result({ ready: reviewed.result.ready, lanes: board.lanes.length,
+          remaining: reviewed.inventory.remaining });
+      }
       throw new Error("unsupported task");
+    }
   }
 }
 

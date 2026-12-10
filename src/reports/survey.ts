@@ -2,7 +2,7 @@ import { byKey, END_OF_DAY, fields, key, record, whole, type Policy } from "../c
 import type { Item, Replay } from "../custody/replay.js";
 import type { Origin } from "../intake/archive.js";
 
-type SiteKind = "origin" | "van" | "tent";
+type SiteKind = "origin" | "van" | "tent" | "transfer";
 interface Site {
   kind: SiteKind;
   id: string;
@@ -70,7 +70,8 @@ function compareSites(a: Site, b: Site): number {
 
 function localSites(policy: Policy): Site[] {
   const area = (kind: SiteKind, rows: { id: string }[]) => rows.map(({ id }) => ({ kind, id }));
-  return [...area("origin", policy.origin), ...area("van", policy.vans), ...area("tent", policy.tents)];
+  return [...area("origin", policy.origin), ...area("van", policy.vans), ...area("tent", policy.tents),
+    ...area("transfer", policy.transfers)];
 }
 
 export function readSurvey(input: unknown, policy: Policy): Survey {
@@ -107,7 +108,8 @@ export function readSurvey(input: unknown, policy: Policy): Survey {
 
 function presentSite(item?: Item): Site | null {
   const location = item?.location;
-  if (location?.kind === "origin" || location?.kind === "van" || location?.kind === "tent") {
+  if (location?.kind === "origin" || location?.kind === "van" || location?.kind === "tent"
+    || location?.kind === "transfer") {
     return { kind: location.kind, id: location.id };
   }
   return null;

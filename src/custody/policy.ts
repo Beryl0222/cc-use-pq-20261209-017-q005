@@ -68,12 +68,94 @@ export interface Run {
   loading: Window;
   dropoff: Window;
 }
-export const moveKinds = ["receive", "load", "unload", "claim", "cancel"] as const;
+export const moveKinds = ["receive", "load", "unload", "claim", "cancel", "transfer", "transferReceive"] as const;
 export type MoveKind = typeof moveKinds[number];
+
+/**
+ * Tent-to-tent handover vocabulary. The canonical kinds are `transfer`
+ * (the closed source tent sends a bag into the inter-tent transit lane) and
+ * `transferReceive` (the receiving tent confirms the bag into its own
+ * stock). Several synonyms are accepted from independently filed originals
+ * so that the two sides can be supplied by different crews and chunks.
+ */
+const kindAliases: Record<string, MoveKind> = {
+  receive: "receive",
+  load: "load",
+  unload: "unload",
+  claim: "claim",
+  cancel: "cancel",
+  transfer: "transfer",
+  transfersend: "transfer",
+  transfer_send: "transfer",
+  transferout: "transfer",
+  transfer_out: "transfer",
+  send: "transfer",
+  sendout: "transfer",
+  send_out: "transfer",
+  dispatch: "transfer",
+  despatch: "transfer",
+  handover: "transfer",
+  hand_over: "transfer",
+  handoff: "transfer",
+  hand_off: "transfer",
+  relay: "transfer",
+  relaysend: "transfer",
+  relay_send: "transfer",
+  forward: "transfer",
+  tenttransfer: "transfer",
+  tent_transfer: "transfer",
+  transferreceive: "transferReceive",
+  transfer_receive: "transferReceive",
+  transferin: "transferReceive",
+  transfer_in: "transferReceive",
+  receiveTransfer: "transferReceive",
+  receive_transfer: "transferReceive",
+  receivetransfer: "transferReceive",
+  accept: "transferReceive",
+  accepttransfer: "transferReceive",
+  accept_transfer: "transferReceive",
+  receivetransferin: "transferReceive",
+  receivehandover: "transferReceive",
+  receive_handover: "transferReceive",
+  handoverreceive: "transferReceive",
+  handover_receive: "transferReceive",
+  handoffreceive: "transferReceive",
+  handoff_receive: "transferReceive",
+  relayreceive: "transferReceive",
+  relay_receive: "transferReceive",
+  receiverelay: "transferReceive",
+  receive_relay: "transferReceive",
+  transferintake: "transferReceive",
+  transfer_intake: "transferReceive",
+  intakeTransfer: "transferReceive",
+  intake_transfer: "transferReceive",
+  arrive: "transferReceive",
+  arrival: "transferReceive",
+  receipt: "transferReceive",
+};
+
+export function canonicalKind(value: unknown): MoveKind | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const direct = kindAliases[normalized];
+  if (direct) return direct;
+  const compact = normalized.replace(/_/g, "");
+  return kindAliases[compact] ?? null;
+}
 
 export interface TeamRule {
   team: string;
   actions: MoveKind[];
+}
+
+export interface TransferLane {
+  id: string;
+  from: string;
+  to: string;
+  capacity: number;
+  send?: Window;
+  receive?: Window;
+  common?: Window;
 }
 
 export interface Policy {
@@ -81,6 +163,7 @@ export interface Policy {
   origin: Desk[];
   vans: Desk[];
   tents: Desk[];
+  transfers: TransferLane[];
   waves: Wave[];
   runs: Run[];
   requiredTeams: string[];
@@ -145,14 +228,14 @@ function readTeamRules(value: unknown, requiredTeams: string[]): TeamRule[] {
     if (!requiredTeams.includes(team)) {
       throw new Error("rule refers to a team outside the shift");
     }
-    const actions = list(row.actions, "allowed actions", moveKinds.length).map(action => {
-      const kind = moveKinds.find(value => value === action);
-      if (!kind) {
+    const actions = [...new Set(list(row.actions, "allowed actions", moveKinds.length + 14).map(action => {
+      const kind = canonicalKind(action);
+      if (!kind || !moveKinds.includes(kind)) {
         throw new Error("unknown movement in a team rule");
       }
       return kind;
-    });
-    return { team, actions: ordered(actions, x => x, "team action") };
+    }))].sort((a, b) => byKey(a, b));
+    return { team, actions };
   });
   if (roles.length !== requiredTeams.length) {
     throw new Error("team rules must cover every required team");
@@ -160,13 +243,84 @@ function readTeamRules(value: unknown, requiredTeams: string[]): TeamRule[] {
   return ordered(roles, row => row.team, "team rule");
 }
 
+function optionalWindow(value: unknown, name: string): Window | undefined {
+  if (value === undefined) return undefined;
+  return window(value, name);
+}
+
+function firstString(row: Record<string, unknown>, names: readonly string[]): string | undefined {
+  for (const name of names) {
+    const value = row[name];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+const laneFromFields = ["from", "source", "origin", "fromTent", "sourceTent", "start"] as const;
+const laneToFields = ["to", "target", "destination", "toTent", "dest", "tent", "end"] as const;
+const laneCapacityFields = ["capacity", "limit", "slots", "positions"] as const;
+const laneSectionAliases = ["transfers", "relays", "handovers", "handoffs", "transferRoutes",
+  "tentTransfers", "relayRoutes", "handoffRoutes"] as const;
+
+function transferLanes(value: unknown, tents: Set<string>): TransferLane[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 512) {
+    throw new Error("transfers must be a bounded list");
+  }
+  return ordered(value.map(item => {
+    const v = record(item, "transfer lane");
+    fields(v, ["id", ...laneFromFields, ...laneToFields, ...laneCapacityFields,
+      "sendWindow", "receiveWindow", "send", "receive", "window"], "transfer lane");
+    const id = key(v.id, "transfer lane id");
+    const from = key(firstString(v, laneFromFields), "transfer lane source tent");
+    const to = key(firstString(v, laneToFields), "transfer lane destination tent");
+    if (!tents.has(from) || !tents.has(to)) {
+      throw new Error("transfer lane endpoints must be registered tents");
+    }
+    if (from === to) {
+      throw new Error("transfer lane must connect distinct tents");
+    }
+    let capacity = 30_000;
+    for (const name of laneCapacityFields) {
+      const raw = v[name];
+      if (raw === undefined) continue;
+      capacity = typeof raw === "number"
+        ? whole(raw, "transfer lane capacity", 1, 30_000)
+        : whole(Number(raw), "transfer lane capacity", 1, 30_000);
+      break;
+    }
+    const common = optionalWindow(v.window, "transfer window");
+    const sendOnly = optionalWindow(v.sendWindow ?? v.send, "transfer send window");
+    const receiveOnly = optionalWindow(v.receiveWindow ?? v.receive, "transfer receive window");
+    const lane: TransferLane = { id, from, to, capacity };
+    if (common) lane.common = common;
+    if (sendOnly || common) lane.send = sendOnly ?? common;
+    if (receiveOnly || common) lane.receive = receiveOnly ?? common;
+    return lane;
+  }), row => row.id, "transfer lane");
+}
+
+function readTransferSection(v: Record<string, unknown>): unknown {
+  const present = laneSectionAliases.filter(name => v[name] !== undefined);
+  if (present.length === 0) return undefined;
+  if (present.length > 1) {
+    throw new Error("policy declares more than one tent-transfer section: " + present.join(", "));
+  }
+  return v[present[0]!];
+}
+
 export function parsePolicy(value: unknown): Policy {
   const v = record(value, "policy");
-  fields(v, ["label", "origin", "vans", "tents", "waves", "runs", "requiredTeams", "teamRules"], "policy");
+  fields(v, ["label", "origin", "vans", "tents", "waves", "runs", "requiredTeams", "teamRules",
+    ...laneSectionAliases], "policy");
   const origin = desks(v.origin, "origin");
   const names = new Set(origin.map(row => row.id));
+  const tentRows = desks(v.tents, "tent");
+  const tentNames = new Set(tentRows.map(row => row.id));
+  const transfers = transferLanes(readTransferSection(v), tentNames);
   const p: Policy = {
-    label: key(v.label, "policy label"), origin, vans: desks(v.vans, "van"), tents: desks(v.tents, "tent"),
+    label: key(v.label, "policy label"), origin, vans: desks(v.vans, "van"), tents: tentRows,
+    transfers,
     waves: ordered(list(v.waves, "waves").map(item => wave(item, names)), row => row.id, "wave"),
     runs: [],
     requiredTeams: ordered(list(v.requiredTeams, "teams").map(t => key(t, "team")), x => x, "team"),

@@ -2,14 +2,27 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { digest, MAX_FILE, packet, PacketReader, type Packet, type Span } from "./wire.js";
-import { END_OF_DAY, fields, key, record, whole } from "../custody/policy.js";
+import { canonicalKind, END_OF_DAY, fields, key, record, whole } from "../custody/policy.js";
 
-export type Move =
-  | { kind: "receive"; box: string; wave: string; origin: string; stub: string }
-  | { kind: "load"; box: string; run: string }
-  | { kind: "unload"; box: string; run: string; tent: string }
-  | { kind: "claim"; box: string; tent: string; stub: string }
-  | { kind: "cancel"; box: string; origin: string };
+export interface ReceiveMove { kind: "receive"; box: string; wave: string; origin: string; stub: string }
+export interface LoadMove { kind: "load"; box: string; run: string }
+export interface UnloadMove { kind: "unload"; box: string; run: string; tent: string }
+export interface ClaimMove { kind: "claim"; box: string; tent: string; stub: string }
+export interface CancelMove { kind: "cancel"; box: string; origin: string }
+/** Send side of a tent-to-tent handover: the closed source tent releases a
+ * bag into the named transit lane. `from` is the source tent when the
+ * original record states it explicitly. */
+export interface TransferSendMove { kind: "transfer"; box: string; lane: string; from: string }
+/** Receive side: the receiving tent confirms a bag already on the lane into
+ * its own stock. `tent` is the destination tent when stated explicitly. */
+export interface TransferReceiveMove { kind: "transferReceive"; box: string; lane: string; tent: string }
+/** Permissive member keeps independently authored (possibly aliased) record
+ * shapes compilable; the reader normalizes every accepted row to a canonical
+ * variant before the replay engine sees it. */
+export type RawMove = { kind: string; box: string; [field: string]: unknown };
+
+export type Move = ReceiveMove | LoadMove | UnloadMove | ClaimMove | CancelMove
+  | TransferSendMove | TransferReceiveMove | RawMove;
 
 export interface Header {
   batch: string;
@@ -44,13 +57,41 @@ function identity(data: Record<string, unknown>): Header {
   return { batch: key(data.batch, "batch"), team: key(data.team, "team"), shift: key(data.shift, "shift") };
 }
 
+const laneFields = ["lane", "transfer", "transferId", "transfer_id", "route", "relay",
+  "handoff", "handoffId", "leg", "move", "laneId"] as const;
+const sourceTentFields = ["from", "source", "origin", "fromTent", "from_tent", "sourceTent",
+  "source_tent", "start"] as const;
+const destTentFields = ["tent", "to", "target", "destination", "toTent", "to_tent", "dest",
+  "destinationTent", "end"] as const;
+
+function pickString(data: Record<string, unknown>, names: readonly string[]): string | undefined {
+  for (const name of names) {
+    const value = data[name];
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+function optionalKey(value: unknown, name: string): string {
+  if (value === undefined) return "";
+  return key(value, name);
+}
+
 function movement(data: Record<string, unknown>, source: Origin): Entry {
   const box = key(data.box, "box");
   const at = whole(data.at, "timestamp", 0, END_OF_DAY - 1);
   const seq = whole(data.seq, "sequence", 1, MAX_ROWS);
   const common = { box, at, seq, evidence: source };
   const base = ["kind", "box", "at", "seq"];
-  switch (data.kind) {
+  // A transfer receipt may be filed under the generic "receive" verb with a
+  // lane reference; distinguish it from first intake at an origin gate.
+  const rawKind = typeof data.kind === "string" ? data.kind : "";
+  const normalized = canonicalKind(rawKind);
+  const laneLike = pickString(data, laneFields) !== undefined;
+  const kind: Move["kind"] = rawKind === "receive" && laneLike && data.wave === undefined
+    ? "transferReceive"
+    : normalized ?? rawKind;
+  switch (kind) {
     case "receive":
       fields(data, [...base, "wave", "origin", "stub"], "receive");
       return { kind: "receive", ...common, wave: key(data.wave, "wave"), origin: key(data.origin, "origin"),
@@ -67,6 +108,19 @@ function movement(data: Record<string, unknown>, source: Origin): Entry {
     case "cancel":
       fields(data, [...base, "origin"], "cancel");
       return { kind: "cancel", ...common, origin: key(data.origin, "origin") };
+    case "transfer": {
+      fields(data, [...base, ...laneFields, ...sourceTentFields, ...destTentFields], "transfer");
+      const lane = key(pickString(data, laneFields), "transfer lane");
+      const fromRaw = pickString(data, sourceTentFields) ?? pickString(data, ["tent"]);
+      const from = optionalKey(fromRaw, "transfer source tent");
+      return { kind: "transfer", ...common, lane, from };
+    }
+    case "transferReceive": {
+      fields(data, [...base, ...laneFields, ...destTentFields, ...sourceTentFields], "transferReceive");
+      const lane = key(pickString(data, laneFields), "transfer lane");
+      const tent = optionalKey(pickString(data, destTentFields), "transfer destination tent");
+      return { kind: "transferReceive", ...common, lane, tent };
+    }
     default:
       throw new Error("unsupported movement type");
   }

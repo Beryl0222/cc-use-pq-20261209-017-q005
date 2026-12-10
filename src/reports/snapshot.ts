@@ -6,6 +6,7 @@ import { replay, type Replay } from "../custody/replay.js";
 import { checkOriginal, readArchive, type Archive, type Origin } from "../intake/archive.js";
 import { digest, MAX_PAYLOAD } from "../intake/wire.js";
 import { inventory, type Inventory } from "./inventory.js";
+import { relayBoard, type RelayBoard } from "./relay.js";
 
 export interface Source {
   input: string;
@@ -15,6 +16,7 @@ export interface Report {
   policy: Policy;
   result: Replay;
   inventory: Inventory;
+  board: RelayBoard;
   problems: { input: string; faults: Archive["faults"] }[];
 }
 const FILE_LIMIT = 160;
@@ -43,7 +45,7 @@ export function report(raw: unknown, input: Archive[], through?: number): Report
   const result = replay(policy, input, through);
   const problems = input.filter(row => row.faults.length !== 0)
     .map(({ input, faults }) => ({ input, faults })).sort((a, b) => a.input.localeCompare(b.input, "en"));
-  return { policy, result, inventory: inventory(policy, result), problems };
+  return { policy, result, inventory: inventory(policy, result), board: relayBoard(policy, result, through), problems };
 }
 
 export async function readReport(raw: unknown, sources: Source[], width: number, through?: number): Promise<Report> {
